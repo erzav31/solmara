@@ -137,6 +137,37 @@ export function drawWorld(r, world) {
   for (const car of world.cars) drawCar(r, world, car);
   // Mobil PD.
   for (const car of world.pdCars) drawCar(r, world, car, true);
+  // Helikopter wanted 5: sorotan mengikuti pemain, heli melayang di atas.
+  if (world.heli) {
+    ctx.fillStyle = 'rgba(255,255,150,0.10)';
+    ctx.beginPath();
+    ctx.arc(sx(world, world.player.x), sy(world, world.player.y), 110, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,150,0.5)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(sx(world, world.player.x), sy(world, world.player.y), 110, 0, Math.PI * 2);
+    ctx.stroke();
+    const hx = sx(world, world.heli.x);
+    const hy = sy(world, world.heli.y);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath();
+    ctx.ellipse(hx + 8, hy + 10, 26, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.save();
+    ctx.translate(hx, hy);
+    ctx.fillStyle = '#2d3436';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 24, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#636e72';
+    ctx.fillRect(-34, -2, 68, 3);
+    ctx.fillStyle = Math.floor(world.time * 6) % 2 === 0 ? '#ff3838' : '#f5f6fa';
+    ctx.beginPath();
+    ctx.arc(18, 0, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
   // Mobil pemain (tidak ada di world.cars saat dikendarai).
   if (!world.player.onFoot && world.player.car) drawCar(r, world, world.player.car);
   // Pejalan kaki.
@@ -217,6 +248,14 @@ function drawCar(r, world, car, isPD = false) {
     ctx.fillRect(-4, -car.wid / 2 - 3, 8, 5);
     ctx.fillStyle = blink ? '#0984e3' : '#ff3838';
     ctx.fillRect(-4, car.wid / 2 - 2, 8, 5);
+    if (car.roadblock) {
+      // Roadblock: garis oranye supaya terlihat sebagai blokade.
+      ctx.strokeStyle = '#ff9f43';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(-car.len / 2 - 3, -car.wid / 2 - 3, car.len + 6, car.wid + 6, 9);
+      ctx.stroke();
+    }
   } else if (car.kind === 'marked') {
     ctx.strokeStyle = '#ffd700';
     ctx.lineWidth = 3;
@@ -262,7 +301,8 @@ export function drawHUD(r, world) {
   ctx.fillStyle = '#ffd700';
   ctx.font = 'bold 14px monospace';
   const m = world.missions;
-  ctx.fillText(`MISI ${Math.min(m.index + 1, 5)}/5 — ${MISSION_NAMES[Math.min(m.index, 4)]}  $${m.reward}`, 22, CFG.viewH - 62);
+  const done = world.completed.filter(Boolean).length;
+  ctx.fillText(`HARBOUR CREW ${done}/8  •  MISI ${Math.min(m.index + 1, 8)}/8 ${MISSION_NAMES[Math.min(m.index, 7)]}  $${m.reward}`.slice(0, 54), 22, CFG.viewH - 62);
   ctx.fillStyle = '#fff';
   ctx.font = '13px monospace';
   ctx.fillText(m.objectiveText().slice(0, 52), 22, CFG.viewH - 40);
@@ -278,6 +318,16 @@ export function drawHUD(r, world) {
     ctx.fillText(`${kmh} km/h  •  MOBIL`, 22, CFG.viewH - 103);
   } else {
     ctx.fillText(`JALAN KAKI  •  AMMO ${p.reloading ? '...' : p.ammo}/12`, 22, CFG.viewH - 103);
+  }
+  // Indikator autopilot (attract mode saat load) — tengah atas, di antara
+  // panel cash dan bintang wanted (minimap menggambar belakangan dan akan
+  // menutup apa pun di kanannya).
+  if (world.autopilot.active) {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(CFG.viewW / 2 - 160, 12, 320, 30);
+    ctx.fillStyle = '#ffd700';
+    ctx.font = 'bold 13px monospace';
+    ctx.fillText('AUTOPILOT — tekan tombol untuk kendali', CFG.viewW / 2 - 150, 32);
   }
   drawMinimap(r, world);
   // Toast.
@@ -347,8 +397,17 @@ function drawMinimap(r, world) {
     ctx.fill();
   }
   for (const c of world.pdCars) {
-    ctx.fillStyle = '#ff3838';
+    ctx.fillStyle = c.roadblock ? '#ff9f43' : '#ff3838';
     ctx.fillRect(mx + c.x * kx - 2, my + c.y * ky - 2, 4, 4);
+  }
+  if (world.heli) {
+    ctx.fillStyle = '#ffd700';
+    ctx.beginPath();
+    ctx.moveTo(mx + world.heli.x * kx, my + world.heli.y * ky - 5);
+    ctx.lineTo(mx + world.heli.x * kx - 5, my + world.heli.y * ky + 4);
+    ctx.lineTo(mx + world.heli.x * kx + 5, my + world.heli.y * ky + 4);
+    ctx.closePath();
+    ctx.fill();
   }
   const p = world.player;
   ctx.save();
@@ -382,7 +441,7 @@ export function drawScreen(r, world) {
     ctx.fillText('SUN COAST HUSTLE', cx, 268);
     ctx.font = '16px monospace';
     ctx.fillStyle = '#aaa';
-    ctx.fillText('Kota terbuka • 5 misi Harbor Crew • Wanted 0–5', cx, 310);
+    ctx.fillText('Kota terbuka • 8 misi Harbor Crew • Wanted 0–5 • Patroli, roadblock & heli', cx, 310);
     ctx.fillStyle = '#fff';
     ctx.font = 'bold 20px monospace';
     const blink = Math.floor(world.time * 2) % 2 === 0;
@@ -402,7 +461,7 @@ export function drawScreen(r, world) {
     ctx.textAlign = 'center';
     ctx.fillText('JEDA', cx, 340);
     ctx.font = '16px monospace';
-    ctx.fillText('Tekan P untuk lanjut', cx, 380);
+    ctx.fillText('Tekan P untuk lanjut  •  Esc untuk menu utama', cx, 380);
     ctx.textAlign = 'left';
     return;
   }

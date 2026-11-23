@@ -45,9 +45,14 @@ export const CFG = {
   crashCooldown: 0.7,
   crashDamage: 8,
   // Misi
-  missionRewards: [300, 650, 900, 1400, 2500],
+  missionRewards: [300, 650, 900, 1400, 2500, 3200, 4200, 6000],
   getawaySurvive: 45,
   bigScoreDropTime: 60,
+  finaleDropTime: 50,
+  // Polisi
+  patrolCount: 2, // mobil PD patroli cruising saat wanted 0
+  roadblockMinWanted: 3,
+  heliMinWanted: 5,
   // Pemain
   playerHp: 100,
   bustedFine: 200,

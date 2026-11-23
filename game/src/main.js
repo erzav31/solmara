@@ -16,6 +16,7 @@ const renderer = createRenderer(canvas);
 const input = new Input();
 input.attach(canvas);
 const world = createWorld(seed);
+if (typeof window !== 'undefined') window.__solmara = world;
 
 function updateMouseWorld() {
   world.mouseWorld.x = input.mouseX + world.cam.x - CFG.viewW / 2;
@@ -55,9 +56,15 @@ if (shot) {
         world.win = false;
       }
     }
-    if (input.hit('KeyP') || input.hit('Escape')) {
+    if (input.hit('KeyP')) {
       if (world.state === 'play') world.state = 'pause';
       else if (world.state === 'pause') world.state = 'play';
+    }
+    if (input.hit('Escape')) {
+      // Esc dari jeda = menu utama (title hanya menu, bukan gerbang awal).
+      if (world.state === 'play') world.state = 'pause';
+      else if (world.state === 'pause') world.state = 'title';
+      else if (world.state === 'title') world.state = 'play';
     }
     if (world.state === 'play') stepWorld(world, input, dt);
     render();

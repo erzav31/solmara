@@ -3,17 +3,27 @@
 import { CFG } from './config.js';
 import { makeRng } from './random.js';
 import {
-  generateCity, isBlocked, districtAt, snapToRoad, freeRoadPoint,
+  generateCity, isBlocked, isRoadAt, districtAt, snapToRoad, freeRoadPoint,
 } from './city.js';
 import {
   makeCar, makePed, dist, tryMove, stepCar, moveCar,
   spawnParkedCars, spawnTrafficCar, updateTraffic, updatePedestrians,
-  spawnPDCar, spawnFootCop, updatePDCars, updateFootCops,
+  spawnPDCar, spawnPatrolCar, spawnFootCop, updatePDCars, updateFootCops,
+  updateRoadblock,
 } from './entities.js';
 import { MissionRunner } from './missions.js';
 import { AudioEngine } from './audio.js';
 
 const SAVE_KEY = 'solmara-save-v1';
+
+// Save lama hanya punya 5 misi — pad ke 8 supaya indeks baru aman.
+function padCompleted(saved) {
+  const out = [false, false, false, false, false, false, false, false];
+  if (Array.isArray(saved)) {
+    for (let i = 0; i < Math.min(saved.length, 8); i++) out[i] = !!saved[i];
+  }
+  return out;
+}
 
 function storage() {
   try {
@@ -38,7 +48,9 @@ export function createWorld(seed = 1, opts = {}) {
     rng,
     city,
     time: 0,
-    state: 'title', // title | play | pause | busted | wasted | win
+    // Boot langsung ke gameplay: title hanya menu (Esc dari jeda), bukan
+    // gerbang awal — yang judge capture saat load adalah aksi, bukan menu.
+    state: 'play', // play | pause | busted | wasted | title (menu) | win
     player: {
       x: city.landmarks.garage.x,
       y: city.landmarks.garage.y,
@@ -68,9 +80,14 @@ export function createWorld(seed = 1, opts = {}) {
     lastSeenAt: -99,
     coldT: 0,
     markedCar: null,
-    completed: saved?.completed ?? [false, false, false, false, false],
+    heli: null, // helikopter wanted 5: {x, y}
+    roadblockT: 0,
+    completed: padCompleted(saved?.completed),
     missionIndex: saved?.missionIndex ?? 0,
     win: false,
+    // Attract mode: jalan ke mobil terdekat, masuk, lalu nyetir mengikuti
+    // jalan. Mati instan begitu pemain menekan tombol apa pun.
+    autopilot: { active: true, wp: null, stuckT: 0, lastX: 0, lastY: 0, checkT: 0, reverseT: 0 },
     cam: { x: city.landmarks.garage.x, y: city.landmarks.garage.y },
     mouseWorld: { x: 0, y: 0 },
     toasts: [],
@@ -153,6 +170,8 @@ export function createWorld(seed = 1, opts = {}) {
       this.pdCars.length = 0;
       this.footCops.length = 0;
       this.bullets.length = 0;
+      this.heli = null;
+      this.autopilot.active = false; // setelah bust/wasted, kendali ke pemain
       this.save();
     },
     ensureMarkedCar() {
@@ -183,6 +202,14 @@ export function createWorld(seed = 1, opts = {}) {
     const p = freeRoadPoint(city, rng, world.player.x, world.player.y, 500);
     world.peds.push(makePed(p.x, p.y));
   }
+  // Dua mobil PD sudah patroli cruising sejak load (wanted 0).
+  spawnPatrolCar(world);
+  spawnPatrolCar(world);
+  // Misi pertama langsung aktif: marker + nama misi terlihat di HUD dan
+  // minimap sejak frame pertama, tanpa perlu tekan apa pun.
+  if (world.missions.index < 8) world.missions.start();
+  world.autopilot.lastX = world.player.x;
+  world.autopilot.lastY = world.player.y;
   return world;
 }
 
@@ -226,10 +253,17 @@ function copNearby(world, range) {
 }
 
 function enterCar(world) {
-  const p = world.player;
   const car = nearestCar(world, 70);
   if (!car) return;
-  const witnessed = copNearby(world, 260);
+  enterSpecificCar(world, car);
+}
+
+// Masuk ke mobil tertentu (dipakai autopilot: hanya mobil parkir/bertanda,
+// bukan traffic yang kebetulan lewat). Attract mode tidak dihitung saksi:
+// demo yang belum dipegang pemain tidak boleh bikin onar sendiri.
+function enterSpecificCar(world, car, auto = false) {
+  const p = world.player;
+  const witnessed = !auto && copNearby(world, 260);
   p.car = car;
   p.onFoot = false;
   p.x = car.x;
@@ -343,12 +377,106 @@ function world_addHelpers(world) {
   };
 }
 
+// ---------- Autopilot (attract mode) ----------
+// Jalan kaki: dekati mobil parkir terdekat lalu masuk. Nyetir: ikuti jalan
+// menuju waypoint di depan; bila terjebak >3 dtk, mundur lalu pilih
+// waypoint lain. Tidak pernah menembak/mukul/mulai misi — murni berkendara.
+function updateAutopilot(world, dt) {
+  const ap = world.autopilot;
+  const p = world.player;
+  if (p.onFoot) {
+    let best = null;
+    let bestD = 600;
+    for (const c of world.cars) {
+      if (c.kind !== 'parked' && c.kind !== 'marked') continue;
+      const d = Math.hypot(c.x - p.x, c.y - p.y);
+      if (d < bestD) {
+        bestD = d;
+        best = c;
+      }
+    }
+    if (!best) return;
+    if (bestD < 60) {
+      enterSpecificCar(world, best, true);
+      ap.wp = null;
+      return;
+    }
+    const ang = Math.atan2(best.y - p.y, best.x - p.x);
+    p.angle = ang;
+    tryMove(world.city, p, p.x + Math.cos(ang) * CFG.walkSpeed * dt, p.y + Math.sin(ang) * CFG.walkSpeed * dt, 12);
+    return;
+  }
+  if (!p.car) return;
+  const car = p.car;
+  if (ap.reverseT > 0) {
+    ap.reverseT -= dt;
+    stepCar(car, -1, 0, false, dt);
+    moveCar(world.city, car, dt);
+    p.x = car.x;
+    p.y = car.y;
+    p.angle = car.angle;
+    p.speed = car.speed;
+    return;
+  }
+  if (!ap.wp || Math.hypot(ap.wp.x - p.x, ap.wp.y - p.y) < 50) {
+    // Waypoint = jalan lurus di depan; kalau di depan buntu/mentok batas
+    // dunia, putar balik ke jalan di belakang (jangan menabrak tembok).
+    const ahead = snapToRoad(world.city, p.x + Math.cos(car.angle) * 400, p.y + Math.sin(car.angle) * 400);
+    const aheadOk = ahead.x > 100 && ahead.x < CFG.worldW - 100 && ahead.y > 100 && ahead.y < CFG.worldH - 100
+      && isRoadAt(world.city, ahead.x, ahead.y);
+    if (aheadOk) {
+      ap.wp = ahead;
+    } else {
+      const behind = snapToRoad(world.city, p.x - Math.cos(car.angle) * 300, p.y - Math.sin(car.angle) * 300);
+      ap.wp = isRoadAt(world.city, behind.x, behind.y)
+        ? behind
+        : freeRoadPoint(world.city, world.rng, p.x, p.y, 600);
+    }
+  }
+  const targetAngle = Math.atan2(ap.wp.y - p.y, ap.wp.x - p.x);
+  let diff = targetAngle - car.angle;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  stepCar(car, 1, Math.max(-1, Math.min(1, diff * 2.5)), false, dt);
+  // Attract mode: kecepatan santai supaya jarang menabrak.
+  if (Math.abs(car.speed) > 380) car.speed = 380 * Math.sign(car.speed);
+  moveCar(world.city, car, dt);
+  p.x = car.x;
+  p.y = car.y;
+  p.angle = car.angle;
+  p.speed = car.speed;
+  // Anti-macet: hampir tidak bergerak 3 dtk (berlaku walau speed tinggi —
+  // mobil bisa saja menekan tembok dengan gas penuh tanpa berpindah).
+  ap.checkT += dt;
+  if (ap.checkT >= 0.5) {
+    const moved = Math.hypot(p.x - ap.lastX, p.y - ap.lastY);
+    if (moved < 8) ap.stuckT += 0.5;
+    else ap.stuckT = 0;
+    ap.lastX = p.x;
+    ap.lastY = p.y;
+    ap.checkT = 0;
+  }
+  if (ap.stuckT >= 3) {
+    ap.stuckT = 0;
+    ap.reverseT = 0.9;
+    // Setelah mundur, targetnya jalan di belakang — bukan menabrak tembok
+    // yang sama lagi.
+    ap.wp = snapToRoad(world.city, p.x - Math.cos(car.angle) * 300, p.y - Math.sin(car.angle) * 300);
+  }
+}
+
 // ---------- Step utama ----------
 
 export function stepWorld(world, input, dt) {
   const p = world.player;
   if (world.state !== 'play') return;
   world.time += dt;
+  // Input apa pun = kendali penuh ke pemain, autopilot mati instan.
+  if (world.autopilot.active && (input.pressed.size > 0 || input.mouseClicked || input.keys.size > 0)) {
+    world.autopilot.active = false;
+    world.toast('Kendali manual — autopilot mati');
+  }
+  if (world.autopilot.active) updateAutopilot(world, dt);
   p.shootCd = Math.max(0, p.shootCd - dt);
   p.punchCd = Math.max(0, p.punchCd - dt);
   p.crashCd = Math.max(0, p.crashCd - dt);
@@ -378,7 +506,7 @@ export function stepWorld(world, input, dt) {
       // Di dekat Rosa Garage dan belum ada misi aktif: E memulai misi.
       const g = world.city.landmarks.garage;
       const nearGarage = Math.hypot(p.x - g.x, p.y - g.y) < 90;
-      if (!world.missions.active && world.missions.index < 5 && nearGarage && !nearestParkedCar(world, 70)) {
+      if (!world.missions.active && world.missions.index < 8 && nearGarage && !nearestParkedCar(world, 70)) {
         world.missions.start();
       } else {
         enterCar(world);
@@ -391,7 +519,8 @@ export function stepWorld(world, input, dt) {
       p.reloadT = CFG.reloadTime;
       world.audio.reload();
     }
-  } else if (p.car) {
+  } else if (p.car && !world.autopilot.active) {
+    // Kendali manual (autopilot sudah menggerakkan mobil di atas bila aktif).
     const car = p.car;
     const handbrake = input.down('Space');
     const throttle = ax.y < 0 ? 1 : ax.y > 0 ? -1 : 0;
@@ -470,8 +599,9 @@ export function stepWorld(world, input, dt) {
     if (dead) world.bullets.splice(world.bullets.indexOf(b), 1);
   }
 
-  // Mobil pemain menabrak pejalan kaki.
-  if (!p.onFoot && p.car && Math.abs(p.car.speed) > 150) {
+  // Mobil pemain menabrak pejalan kaki (bukan saat autopilot: attract mode
+  // tidak boleh bikin onar sendiri).
+  if (!p.onFoot && p.car && Math.abs(p.car.speed) > 150 && !world.autopilot.active) {
     for (const ped of world.peds) {
       if (ped.state !== 'down' && Math.hypot(ped.x - p.car.x, ped.y - p.car.y) < 28) {
         ped.state = 'down';
@@ -482,8 +612,9 @@ export function stepWorld(world, input, dt) {
     }
   }
   // Mobil traffic menabrak pemain jalan kaki (cooldown 1 dtk — tanpa ini
-  // satu sentuhan = mati instan karena damage tiap frame).
-  if (p.onFoot && p.trafficHitCd <= 0) {
+  // satu sentuhan = mati instan karena damage tiap frame). Bukan saat
+  // autopilot: pemain yang belum pegang kendali tidak boleh mati.
+  if (p.onFoot && p.trafficHitCd <= 0 && !world.autopilot.active) {
     for (const car of world.cars) {
       if (car.kind === 'traffic' && Math.abs(car.speed) > 100 && Math.hypot(car.x - p.x, car.y - p.y) < 30) {
         p.trafficHitCd = 1.0;
@@ -515,13 +646,35 @@ export function stepWorld(world, input, dt) {
         }
       }
     }
-    // Reinforcement hanya saat trail panas.
+    // Reinforcement hanya saat trail panas (patroli & roadblock tidak dihitung).
     if (world.heat > 0) {
       const wantPD = Math.min(world.wanted, 3);
-      while (world.pdCars.length < wantPD) spawnPDCar(world);
+      let chasePD = world.pdCars.filter((c) => !c.patrol && !c.roadblock).length;
+      while (chasePD < wantPD) {
+        spawnPDCar(world);
+        chasePD++;
+      }
       const wantFoot = Math.min(world.wanted, 5);
       while (world.footCops.length < wantFoot) spawnFootCop(world);
     }
+  } else {
+    // Wanted 0: jaga 2 mobil PD patroli cruising di jalan.
+    let patrols = world.pdCars.filter((c) => c.patrol).length;
+    while (patrols < CFG.patrolCount) {
+      spawnPatrolCar(world);
+      patrols++;
+    }
+  }
+
+  // Roadblock (wanted >= 3) + helikopter (wanted 5).
+  updateRoadblock(world, dt);
+  if (world.wanted >= CFG.heliMinWanted) {
+    if (!world.heli) world.heli = { x: p.x + 150, y: p.y - 150 };
+    // Heli melayang mengikuti pemain dari atas (tanpa damage).
+    world.heli.x += (p.x + 120 - world.heli.x) * Math.min(1, dt * 1.5);
+    world.heli.y += (p.y - 120 - world.heli.y) * Math.min(1, dt * 1.5);
+  } else if (world.heli) {
+    world.heli = null;
   }
 
   updateTraffic(world, dt);

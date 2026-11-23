@@ -1,7 +1,7 @@
 // Mobil, pejalan kaki, polisi. Semua update menerima `world` apa adanya
 // (tanpa import world.js) supaya modul ini bisa dipakai logic test.
 import { CFG } from './config.js';
-import { isBlocked, isRoadAt, snapToRoad, freeRoadPoint, freeRoadPointMin } from './city.js';
+import { isBlocked, isRoadAt, inBuilding, snapToRoad, freeRoadPoint, freeRoadPointMin, hasLineOfSight } from './city.js';
 
 const CAR_COLORS = ['#c0392b', '#2980b9', '#f39c12', '#27ae60', '#8e44ad', '#dfe6e9', '#2d3436', '#e17055', '#00b8a9'];
 const PED_COLORS = ['#e74c3c', '#3498db', '#f1c40f', '#2ecc71', '#9b59b6', '#fd79a8', '#e67e22', '#1abc9c'];
@@ -23,6 +23,10 @@ export function makeCar(x, y, angle, kind, color) {
     shootCd: 0,
     len: 46,
     wid: 22,
+    patrol: false, // mobil PD patroli cruising (wanted 0)
+    roadblock: false, // mobil PD parkir melintang (wanted >= 3)
+    unstuckT: 0, // sedang mundur keluar dari mentok gedung
+    backup: false, // giliran manuver lepas-mentok berikutnya = mundur
   };
 }
 
@@ -50,6 +54,8 @@ export function makeFootCop(x, y) {
     state: 'patrol', // patrol | chase | giveup
     hp: 100,
     lastSeen: -99,
+    lastSeenX: x, // posisi terakhir pemain terlihat (LOS)
+    lastSeenY: y,
     bustT: 0,
     shootCd: 0,
     dir: Math.random() * Math.PI * 2,
@@ -81,7 +87,7 @@ export function stepCar(car, throttle, steer, handbrake, dt) {
   if (throttle > 0) car.speed += CFG.carAccel * throttle * dt;
   else if (throttle < 0) {
     if (car.speed > 5) car.speed -= CFG.carBrake * dt;
-    else car.speed += CFG.carReverse * dt * -throttle;
+    else car.speed += CFG.carReverse * dt * throttle; // throttle -1 = mundur
   } else {
     car.speed -= Math.sign(car.speed) * CFG.carDrag * Math.abs(car.speed) * dt * 2;
     if (Math.abs(car.speed) < 4) car.speed = 0;
@@ -107,10 +113,41 @@ export function moveCar(city, car, dt) {
     car.y = ny;
     return true;
   }
+  // Terjepit: hidung/ekor/pusat SUDAH di dalam gedung (rotasi tanpa cek
+  // tabrakan bisa menyangkutkan mobil di sudut gedung). Dorong keluar
+  // sepanjang sumbu penetrasi terkecil — tanpa ini mobil macet total karena
+  // tiap frame bergerak kurang dari kedalaman jepitan.
+  if (pushOutOfBuilding(city, car)) return true;
   // Menabrak: berhenti, pantul sedikit.
   if (Math.abs(car.speed) > 120) car.speed *= -0.25;
   else car.speed = 0;
   return false;
+}
+
+// Dorong mobil keluar dari gedung bila salah satu titiknya sudah di dalam.
+// Kembalikan true bila ada dorongan (mobil berpindah).
+function pushOutOfBuilding(city, car) {
+  let pushed = false;
+  const pts = [
+    { x: car.x + Math.cos(car.angle) * 20, y: car.y + Math.sin(car.angle) * 20 },
+    { x: car.x, y: car.y },
+    { x: car.x - Math.cos(car.angle) * 20, y: car.y - Math.sin(car.angle) * 20 },
+  ];
+  for (const pt of pts) {
+    const b = inBuilding(city, pt.x, pt.y);
+    if (!b) continue;
+    const left = pt.x - b.x;
+    const right = b.x + b.w - pt.x;
+    const top = pt.y - b.y;
+    const bottom = b.y + b.h - pt.y;
+    const m = Math.min(left, right, top, bottom);
+    if (m === left) car.x -= left + 1;
+    else if (m === right) car.x += right + 1;
+    else if (m === top) car.y -= top + 1;
+    else car.y += bottom + 1;
+    pushed = true;
+  }
+  return pushed;
 }
 
 // Mobil parkir di bahu jalan, sejajar arah jalan (tidak pernah di gedung).
@@ -156,16 +193,48 @@ export function updateTraffic(world, dt) {
       world.cars.splice(world.cars.indexOf(car), 1);
       continue;
     }
-    // Jalan lurus di jalannya; di persimpangan kadang belok.
-    if (isRoadAt(city, car.x + Math.cos(car.angle) * 60, car.y + Math.sin(car.angle) * 60)) {
-      if (Math.random() < dt * 0.12) car.angle += (Math.random() < 0.5 ? 1 : -1) * Math.PI / 2;
+    cruiseCar(city, car, dt, 180);
+  }
+}
+
+// Mobil cruising mengikuti jalan (traffic & patroli PD): lurus di jalannya,
+// kadang belok di persimpangan; kalau mentok gedung, lepas dengan manuver
+// giliran (hadap jalan + maju pelan, lalu mundur lurus).
+function cruiseCar(city, car, dt, cruiseSpeed) {
+  if (car.unstuckT > 0) {
+    car.unstuckT -= dt;
+    car.speed = -120;
+    moveCar(city, car, dt);
+    return;
+  }
+  if (isRoadAt(city, car.x + Math.cos(car.angle) * 60, car.y + Math.sin(car.angle) * 60)) {
+    // Belok hanya bila jalan silangnya benar ada di depan (persimpangan) —
+    // belok di tengah blok membuat mobil masuk ke deretan gedung.
+    if (Math.random() < dt * 0.12) {
+      const turn = (Math.random() < 0.5 ? 1 : -1) * Math.PI / 2;
+      const na = car.angle + turn;
+      if (isRoadAt(city, car.x + Math.cos(na) * 60, car.y + Math.sin(na) * 60)) car.angle = na;
+    }
+  } else {
+    // Keluar jalur: belok balik ke jalan terdekat.
+    const p = snapToRoad(city, car.x, car.y);
+    car.angle = Math.atan2(p.y - car.y, p.x - car.x);
+  }
+  if (Math.abs(car.speed) < 140) car.speed = cruiseSpeed;
+  if (!moveCar(city, car, dt)) {
+    // Mentok gedung: mobil berhenti total tidak bisa belok (turnRate ikut
+    // speed) — giliran pertama hadap jalan terdekat lalu maju pelan,
+    // giliran berikut mundur lurus 0,5 dtk.
+    if (car.backup) {
+      car.backup = false;
+      car.unstuckT = 0.5;
+      car.speed = -120;
     } else {
-      // Keluar jalur: belok balik ke jalan terdekat.
+      car.backup = true;
       const p = snapToRoad(city, car.x, car.y);
       car.angle = Math.atan2(p.y - car.y, p.x - car.x);
+      car.speed = 120;
     }
-    if (Math.abs(car.speed) < 140) car.speed = 180;
-    moveCar(city, car, dt);
   }
 }
 
@@ -234,6 +303,59 @@ export function spawnPDCar(world) {
   return car;
 }
 
+// Mobil PD patroli: cruising mengikuti jalan saat wanted 0 (bukan diam).
+export function spawnPatrolCar(world) {
+  const { city, rng, player } = world;
+  const p = freeRoadPointMin(city, rng, player.x, player.y, 400, 800);
+  const onAvenue = city.avenues.some((ax) => Math.abs(p.x - ax) <= CFG.roadHalf);
+  const angle = onAvenue ? (rng.chance(0.5) ? Math.PI / 2 : -Math.PI / 2) : rng.chance(0.5) ? 0 : Math.PI;
+  const car = makeCar(p.x, p.y, angle, 'pd', '#1a1a2e');
+  car.speed = 170;
+  car.patrol = true;
+  world.pdCars.push(car);
+  return car;
+}
+
+// Roadblock: wanted >= 3, 2 mobil PD parkir melintang di jalan di depan
+// pemain. Hilang saat wanted < 3; reposisi kalau pemain sudah jauh.
+export function updateRoadblock(world, dt) {
+  world.roadblockT = Math.max(0, (world.roadblockT || 0) - dt);
+  const blocks = world.pdCars.filter((c) => c.roadblock);
+  if (world.wanted < CFG.roadblockMinWanted) {
+    if (blocks.length) world.pdCars = world.pdCars.filter((c) => !c.roadblock);
+    return;
+  }
+  const p = world.player;
+  if (blocks.length) {
+    const cx = blocks.reduce((s, c) => s + c.x, 0) / blocks.length;
+    const cy = blocks.reduce((s, c) => s + c.y, 0) / blocks.length;
+    if (Math.hypot(cx - p.x, cy - p.y) > 1000) {
+      world.pdCars = world.pdCars.filter((c) => !c.roadblock);
+      world.roadblockT = 0;
+    }
+    return;
+  }
+  if (world.roadblockT > 0) return;
+  const fx = p.x + Math.cos(p.angle) * 380;
+  const fy = p.y + Math.sin(p.angle) * 380;
+  const pt = snapToRoad(world.city, fx, fy);
+  if (isBlocked(world.city, pt.x, pt.y)) {
+    world.roadblockT = 1;
+    return;
+  }
+  const onAvenue = world.city.avenues.some((ax) => Math.abs(pt.x - ax) <= CFG.roadHalf);
+  const angle = onAvenue ? 0 : Math.PI / 2;
+  const dx = onAvenue ? 0 : 30;
+  const dy = onAvenue ? 30 : 0;
+  for (const s of [-1, 1]) {
+    const car = makeCar(pt.x + dx * s, pt.y + dy * s, angle, 'pd', '#1a1a2e');
+    car.speed = 0;
+    car.roadblock = true;
+    world.pdCars.push(car);
+  }
+  world.roadblockT = 5;
+}
+
 export function spawnFootCop(world) {
   const { city, rng, player } = world;
   const p = freeRoadPointMin(city, rng, player.x, player.y, 280, 450);
@@ -249,8 +371,14 @@ export function updatePDCars(world, dt) {
     car.ramCd = Math.max(0, car.ramCd - dt);
     car.shootCd = Math.max(0, car.shootCd - dt);
     const d = dist(car, player);
-    // Wanted 0 = polisi menyerah: menjauh lalu despawn.
+    // Roadblock: parkir melintang, diam di tempat (lampu tetap berkedip).
+    if (car.roadblock) continue;
+    // Wanted 0: patroli cruising mengikuti jalan; pengejar menyerah.
     if (world.wanted === 0) {
+      if (car.patrol) {
+        cruiseCar(world.city, car, dt, 170);
+        continue;
+      }
       const away = Math.atan2(car.y - player.y, car.x - player.x);
       let diff = away - car.angle;
       while (diff > Math.PI) diff -= Math.PI * 2;
@@ -260,6 +388,8 @@ export function updatePDCars(world, dt) {
       if (d > 900) world.pdCars.splice(world.pdCars.indexOf(car), 1);
       continue;
     }
+    // Wanted > 0: patroli ikut mengejar.
+    car.patrol = false;
     const targetAngle = Math.atan2(player.y - car.y, player.x - car.x);
     let diff = targetAngle - car.angle;
     while (diff > Math.PI) diff -= Math.PI * 2;
@@ -297,16 +427,29 @@ export function updateFootCops(world, dt) {
   for (const cop of [...world.footCops]) {
     cop.shootCd = Math.max(0, cop.shootCd - dt);
     const d = dist(cop, player);
-    const sees = d < 620 && player.hp > 0;
-    if (sees) cop.lastSeen = world.time;
+    // LOS: mengejar hanya bila melihat pemain (jarak + garis pandang tidak
+    // terhalang gedung), atau bila pemain dalam radius dekat (120).
+    const los = hasLineOfSight(world.city, cop.x, cop.y, player.x, player.y);
+    const sees = player.hp > 0 && (d < 120 || (d < 620 && los));
+    if (sees) {
+      cop.lastSeen = world.time;
+      cop.lastSeenX = player.x;
+      cop.lastSeenY = player.y;
+    }
     const lostFor = world.time - cop.lastSeen;
     if (world.wanted > 0 && sees) cop.state = 'chase';
     else if (cop.state === 'chase' && lostFor > CFG.copGiveUpTime) cop.state = 'giveup';
     if (cop.state === 'chase') {
-      const ang = Math.atan2(player.y - cop.y, player.x - cop.x);
+      // Kehilangan jejak: menuju posisi terakhir terlihat, lalu patroli lagi.
+      const tx = sees ? player.x : cop.lastSeenX;
+      const ty = sees ? player.y : cop.lastSeenY;
+      const ang = Math.atan2(ty - cop.y, tx - cop.x);
       cop.angle = ang;
       const spd = 235;
       tryMove(world.city, cop, cop.x + Math.cos(ang) * spd * dt, cop.y + Math.sin(ang) * spd * dt, 10);
+      if (!sees && Math.hypot(cop.lastSeenX - cop.x, cop.lastSeenY - cop.y) < 30) {
+        cop.state = 'patrol';
+      }
       // Membekuk: dekat cukup lama.
       if (d < CFG.footCopBustRange) {
         cop.bustT += dt;

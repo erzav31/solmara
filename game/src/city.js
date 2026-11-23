@@ -72,6 +72,10 @@ export function generateCity(seed) {
     dropC: nearestRoadPoint(2500, 1100, avenues, streets),
     farePickup: nearestRoadPoint(900, 1500, avenues, streets),
     fareDropoff: nearestRoadPoint(2700, 500, avenues, streets),
+    // Harbor Heist: antar mobil curian ke Chop Shop.
+    chopShop: nearestRoadPoint(2300, 1900, avenues, streets),
+    // Heat Breaker: ambil paket panas di The Yards.
+    heatPickup: nearestRoadPoint(2100, 1700, avenues, streets),
   };
 
   return { avenues, streets, buildings, trees, docks, landmarks, park: PARK, marina: MARINA };
@@ -137,6 +141,18 @@ export function isBlocked(city, x, y) {
   if (x < 8 || y < 8 || x >= CFG.worldW - 8 || y >= CFG.worldH - 8) return true;
   if (isWater(city, x, y)) return true;
   return inBuilding(city, x, y) !== null;
+}
+
+// Garis pandang lurus terhalang gedung? Sampel tiap ~24 unit; air dan
+// batas dunia juga menghalangi (dipakai LOS polisi jalan kaki).
+export function hasLineOfSight(city, x0, y0, x1, y1) {
+  const d = Math.hypot(x1 - x0, y1 - y0);
+  const steps = Math.max(1, Math.ceil(d / 24));
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    if (isBlocked(city, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)) return false;
+  }
+  return true;
 }
 
 export function districtAt(city, x, y) {
